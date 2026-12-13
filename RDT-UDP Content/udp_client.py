@@ -81,7 +81,7 @@ def run_client(server_ip, server_port, num_messages, interval):
                 if running.is_set():
                     print(f"[CLIENT] Receive error: {e}")
             now = time.time()
-            with stats_lock:
+            with stats_lock: #To Fix (rafervi)
                 for seq, entry in list(waiting.items()):
                     if now - entry["sent_at"] > TIMEOUT:
                         if entry["retries"] < MAX_RETRIES:
@@ -92,7 +92,7 @@ def run_client(server_ip, server_port, num_messages, interval):
                             print(
                                 f"[CLIENT] ↻ Retransmitting #{seq} (retry {entry['retries']})"
                             )
-                        else:
+                        else: #Packet drops after many retries, how to fix
                             print(f"[CLIENT] ✗ Too many retries, dropping #{seq}")
                             del waiting[seq]
                             gave_up_count += 1
