@@ -8,6 +8,8 @@ import socket
 import threading
 import time
 
+from rdt_packet import ACK, DATA, make_packet, parse_packet
+
 
 def run_client(server_ip, server_port, num_messages, interval):
     """Run a simple UDP client that sends and receives messages asynchronously"""
@@ -42,40 +44,25 @@ def run_client(server_ip, server_port, num_messages, interval):
             try:
                 data, addr = sock.recvfrom(65535)
                 receive_time = time.time()
-                response = data.decode("utf-8", errors="replace")
+                parsed = parse_packet(data)  # None if the checksum does not match
 
-                # Try to extract message number to calculate RTT
-                rtt = None
-                msg_num = None
-                if "Message #" in response:
-                    try:
-                        # Extract message number from response
-                        start_idx = response.index("Message #") + 9
-                        end_idx = response.index(" ", start_idx)
-                        msg_num = int(response[start_idx:end_idx])
-
-                        with stats_lock:
-                            if msg_num in send_times:
-                                rtt = (receive_time - send_times[msg_num]) * 1000
-                    except (ValueError, IndexError):
-                        pass
-
-                # Check if response is valid or corrupted
                 with stats_lock:
-                    if "ECHO" in response and msg_num:
-                        rtt_str = f" (RTT: {rtt:.1f}ms)" if rtt else ""
-                        if msg_num in waiting:
-                            print(f"[CLIENT] ✓ Received valid response{rtt_str}")
-                            print(f"[CLIENT]   {response}")
-                            received_count += 1
-                            waiting.pop(msg_num, None)
-                        else:
-                            print(f"duplicate reply for #{msg_num}, ignored")
-                    else:
-                        rtt_str = f" (RTT: {rtt:.1f}ms)" if rtt else ""
-                        print(f"[CLIENT] ⚠ Received CORRUPTED response{rtt_str}")
-                        print(f"[CLIENT]   {response}")
+                    if parsed is None or parsed[0] != ACK:
+                        # Treated like a lost reply: the timeout retransmits
                         corrupted_count += 1
+                        print("[CLIENT] ⚠ Received CORRUPTED response, dropped")
+                    else:
+                        _, seq, payload = parsed
+                        if seq in waiting:
+                            rtt = (receive_time - send_times[seq]) * 1000
+                            print(
+                                f"[CLIENT] ✓ Received valid response (RTT: {rtt:.1f}ms)"
+                            )
+                            print(f"[CLIENT]   {payload.decode('utf-8')}")
+                            received_count += 1
+                            waiting.pop(seq)
+                        else:
+                            print(f"[CLIENT] duplicate reply for #{seq}, ignored")
 
             except socket.timeout:
                 # No data available, continue
@@ -108,7 +95,7 @@ def run_client(server_ip, server_port, num_messages, interval):
     try:
         for i in range(1, num_messages + 1):
             message = f"Message #{i} from client at {time.strftime('%H:%M:%S')}"
-            data = message.encode("utf-8")
+            data = make_packet(DATA, i, message.encode("utf-8"))
             try:
                 # Send message
                 print(f"\n[CLIENT] Sending: {message}")
@@ -157,9 +144,7 @@ def run_client(server_ip, server_port, num_messages, interval):
         f"Valid responses received:    {received_count} ({received_count / sent_count * 100:.1f}%)"
     )
     print(f"Retransmited messages sent:  {retransmit_count}")
-    print(
-        f"Corrupted replies discarded: {corrupted_count} ({corrupted_count / sent_count * 100:.1f}%)"
-    )
+    print(f"Corrupted replies discarded: {corrupted_count}")
     print(
         f"Dropped messages:            {gave_up_count} ({gave_up_count / sent_count * 100:.1f}%)"
     )
