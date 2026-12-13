@@ -7,8 +7,10 @@ followed by the payload.
 import struct
 import zlib
 
-DATA = 1
-ACK = 2
+DATA = 1  # client -> server: a message
+ACK = 2  # server -> client: reply for a message (carries the echo)
+SKIP = 3  # client -> server: "I gave up on this seq, stop waiting for it"
+#           server -> client: confirmation that the skip was received
 
 HEADER = struct.Struct("!BIHI")
 

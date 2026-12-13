@@ -7,7 +7,7 @@ import argparse
 import socket
 import time
 
-from rdt_packet import ACK, DATA, make_packet, parse_packet
+from rdt_packet import ACK, DATA, SKIP, make_packet, parse_packet
 
 
 def run_server(port):
@@ -21,34 +21,80 @@ def run_server(port):
     message_count = 0
     corrupted_count = 0
 
+    # [C2/C3] Receiver state
+    expected_seq = 1  # next sequence number to deliver to the "application"
+    buffer = {}  # [C3] messages waiting for a gap to be filled: seq -> text (None = skipped)
+    replies = {}  # [C2] reply already sent for each seq (re-sent on duplicates)
+
     try:
         while True:
             data, addr = sock.recvfrom(65535)
             client_ip, client_port = addr
 
-            # Verify checksum: damaged packets are dropped without a reply
+            # [A2] Verify checksum: damaged packets are dropped without a reply
             parsed = parse_packet(data)
-            if parsed is None or parsed[0] != DATA:
+            if parsed is None or parsed[0] not in (DATA, SKIP):
                 corrupted_count += 1
                 print(f"\n[SERVER] CORRUPTED packet dropped (total: {corrupted_count})")
                 continue
 
-            _, seq, payload = parsed
-            text = payload.decode("utf-8")
-            message_count += 1
-            timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            ptype, seq, payload = parsed
 
-            print(
-                f"\n[SERVER] [{message_count}] Received from {client_ip}:{client_port}"
-            )
-            print(f"[SERVER] Data: {text}")
+            # The client gave up on this seq: stop waiting for it
+            if ptype == SKIP:
+                if seq >= expected_seq and seq not in buffer:
+                    buffer[seq] = None  # placeholder, so the gap can be closed
+                    print(
+                        f"\n[SERVER] SKIP #{seq}: client gave up, gap will be skipped"
+                    )
+                else:
+                    print(f"\n[SERVER] SKIP #{seq}: already received, nothing to skip")
+                # Always confirm, even if the skip itself is a duplicate
+                sock.sendto(make_packet(SKIP, seq), addr)
+            else:
+                text = payload.decode("utf-8")
+                message_count += 1
+                timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
 
-            # Create response
-            response = f"[ECHO #{message_count} at {timestamp}] {text}"
+                print(
+                    f"\n[SERVER] [{message_count}] Received #{seq} from {client_ip}:{client_port}"
+                )
+                print(f"[SERVER] Data: {text}")
 
-            # Send response back with the same sequence number
-            sock.sendto(make_packet(ACK, seq, response.encode("utf-8")), addr)
-            print(f"[SERVER] Sent response to {client_ip}:{client_port}")
+                # [C2] Duplicate: this seq was already received (delivered or waiting
+                # in the buffer). Do not process it again, re-send the stored reply.
+                if seq < expected_seq or seq in buffer:
+                    print(f"[SERVER] = Duplicate #{seq}, not processed again")
+                    reply = replies.get(seq)
+                    if reply is not None:
+                        sock.sendto(reply, addr)
+                        print(
+                            f"[SERVER] Re-sent stored response to {client_ip}:{client_port}"
+                        )
+                    continue
+
+                # [C3] Early packet: there is a gap before it, keep it in the buffer
+                if seq > expected_seq:
+                    print(
+                        f"[SERVER] ~ Out of order #{seq} (expected #{expected_seq}), buffered"
+                    )
+                buffer[seq] = text
+
+                # Reply right away (ACK on arrival, not on delivery), numbered by seq
+                response = f"[ECHO #{seq} at {timestamp}] {text}"
+                reply = make_packet(ACK, seq, response.encode("utf-8"))
+                replies[seq] = reply  # [C2] remember it for duplicates
+                sock.sendto(reply, addr)
+                print(f"[SERVER] Sent response to {client_ip}:{client_port}")
+
+            # [C3] Deliver to the "application" strictly in order: 1, 2, 3, ...
+            while expected_seq in buffer:
+                text = buffer.pop(expected_seq)
+                if text is None:
+                    print(f"[SERVER] SKIPPED #{expected_seq} (never arrived)")
+                else:
+                    print(f"[SERVER] DELIVERED in order #{expected_seq}: {text}")
+                expected_seq += 1
 
     except KeyboardInterrupt:
         print("\n[SERVER] Shutting down...")
