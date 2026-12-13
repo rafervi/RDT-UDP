@@ -7,6 +7,8 @@ import argparse
 import socket
 import time
 
+from rdt_packet import ACK, DATA, make_packet, parse_packet
+
 
 def run_server(port):
     """Run a simple UDP echo server"""
@@ -17,25 +19,35 @@ def run_server(port):
     print("[SERVER] Will echo back all received messages with timestamp")
 
     message_count = 0
+    corrupted_count = 0
 
     try:
         while True:
             data, addr = sock.recvfrom(65535)
-            message_count += 1
-
             client_ip, client_port = addr
+
+            # Verify checksum: damaged packets are dropped without a reply
+            parsed = parse_packet(data)
+            if parsed is None or parsed[0] != DATA:
+                corrupted_count += 1
+                print(f"\n[SERVER] CORRUPTED packet dropped (total: {corrupted_count})")
+                continue
+
+            _, seq, payload = parsed
+            text = payload.decode("utf-8")
+            message_count += 1
             timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
 
             print(
                 f"\n[SERVER] [{message_count}] Received from {client_ip}:{client_port}"
             )
-            print(f"[SERVER] Data: {data.decode('utf-8', errors='replace')}")
+            print(f"[SERVER] Data: {text}")
 
             # Create response
-            response = f"[ECHO #{message_count} at {timestamp}] {data.decode('utf-8', errors='replace')}"
+            response = f"[ECHO #{message_count} at {timestamp}] {text}"
 
-            # Send response back
-            sock.sendto(response.encode("utf-8"), addr)
+            # Send response back with the same sequence number
+            sock.sendto(make_packet(ACK, seq, response.encode("utf-8")), addr)
             print(f"[SERVER] Sent response to {client_ip}:{client_port}")
 
     except KeyboardInterrupt:
