@@ -44,21 +44,18 @@ def run_client(server_ip, server_port, num_messages, interval):
                 receive_time = time.time()
                 response = data.decode("utf-8", errors="replace")
 
-                # Try to extract message number to calculate RTT
+                # [C1] Read the sequence number from the packet header ("seq|payload")
+                # instead of searching the text for "Message #".
+                # The RTT is then calculated per sequence number.
                 rtt = None
                 msg_num = None
-                if "Message #" in response:
-                    try:
-                        # Extract message number from response
-                        start_idx = response.index("Message #") + 9
-                        end_idx = response.index(" ", start_idx)
-                        msg_num = int(response[start_idx:end_idx])
-
-                        with stats_lock:
-                            if msg_num in send_times:
-                                rtt = (receive_time - send_times[msg_num]) * 1000
-                    except (ValueError, IndexError):
-                        pass
+                header, separator, payload = response.partition("|")
+                if separator and header.isdigit():
+                    msg_num = int(header)
+                    response = payload  # from here on: only the echo text
+                    with stats_lock:
+                        if msg_num in send_times:
+                            rtt = (receive_time - send_times[msg_num]) * 1000
 
                 # Check if response is valid or corrupted
                 with stats_lock:
@@ -108,7 +105,10 @@ def run_client(server_ip, server_port, num_messages, interval):
     try:
         for i in range(1, num_messages + 1):
             message = f"Message #{i} from client at {time.strftime('%H:%M:%S')}"
-            data = message.encode("utf-8")
+            # [C1] Put the sequence number in front of the message: "seq|payload".
+            # "data" is also what the retransmission code re-sends, so every retry
+            # of this message carries the same sequence number.
+            data = f"{i}|{message}".encode("utf-8")
             try:
                 # Send message
                 print(f"\n[CLIENT] Sending: {message}")
