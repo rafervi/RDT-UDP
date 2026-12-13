@@ -12,7 +12,7 @@ import time
 def run_client(server_ip, server_port, num_messages, interval):
     """Run a simple UDP client that sends and receives messages asynchronously"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(1.0)  # Short timeout for non-blocking receive
+    sock.settimeout(0.2)  # Short timeout for non-blocking receive
 
     print(f"[CLIENT] Connecting to {server_ip}:{server_port}")
     print(f"[CLIENT] Will send {num_messages} messages with {interval}s interval")
@@ -22,7 +22,12 @@ def run_client(server_ip, server_port, num_messages, interval):
     sent_count = 0
     received_count = 0
     corrupted_count = 0
+    gave_up_count = 0
+    retransmit_count = 0
+    TIMEOUT = 1.0
+    MAX_RETRIES = 10
     send_times = {}  # Track send time for each message number
+    waiting = {}
     stats_lock = threading.Lock()
     running = threading.Event()
     running.set()
@@ -31,7 +36,7 @@ def run_client(server_ip, server_port, num_messages, interval):
 
     def receive_handler():
         """Handle receiving responses in separate thread"""
-        nonlocal received_count, corrupted_count
+        nonlocal received_count, corrupted_count, gave_up_count, retransmit_count
 
         while running.is_set():
             try:
@@ -59,9 +64,13 @@ def run_client(server_ip, server_port, num_messages, interval):
                 with stats_lock:
                     if "ECHO" in response and msg_num:
                         rtt_str = f" (RTT: {rtt:.1f}ms)" if rtt else ""
-                        print(f"[CLIENT] ✓ Received valid response{rtt_str}")
-                        print(f"[CLIENT]   {response}")
-                        received_count += 1
+                        if msg_num in waiting:
+                            print(f"[CLIENT] ✓ Received valid response{rtt_str}")
+                            print(f"[CLIENT]   {response}")
+                            received_count += 1
+                            waiting.pop(msg_num, None)
+                        else:
+                            print(f"duplicate reply for #{msg_num}, ignored")
                     else:
                         rtt_str = f" (RTT: {rtt:.1f}ms)" if rtt else ""
                         print(f"[CLIENT] ⚠ Received CORRUPTED response{rtt_str}")
@@ -70,10 +79,26 @@ def run_client(server_ip, server_port, num_messages, interval):
 
             except socket.timeout:
                 # No data available, continue
-                continue
+                pass
             except Exception as e:
                 if running.is_set():
                     print(f"[CLIENT] Receive error: {e}")
+            now = time.time()
+            with stats_lock:
+                for seq, entry in list(waiting.items()):
+                    if now - entry["sent_at"] > TIMEOUT:
+                        if entry["retries"] < MAX_RETRIES:
+                            sock.sendto(entry["data"], (server_ip, server_port))
+                            entry["sent_at"] = now
+                            entry["retries"] += 1
+                            retransmit_count += 1
+                            print(
+                                f"[CLIENT] ↻ Retransmitting #{seq} (retry {entry['retries']})"
+                            )
+                        else:
+                            print(f"[CLIENT] ✗ Too many retries, dropping #{seq}")
+                            del waiting[seq]
+                            gave_up_count += 1
 
     # Start receive thread
     receive_thread = threading.Thread(target=receive_handler, daemon=True)
@@ -83,16 +108,20 @@ def run_client(server_ip, server_port, num_messages, interval):
     try:
         for i in range(1, num_messages + 1):
             message = f"Message #{i} from client at {time.strftime('%H:%M:%S')}"
-
+            data = message.encode("utf-8")
             try:
                 # Send message
                 print(f"\n[CLIENT] Sending: {message}")
                 send_time = time.time()
-                sock.sendto(message.encode("utf-8"), (server_ip, server_port))
-
                 with stats_lock:
                     sent_count += 1
                     send_times[i] = send_time
+                    waiting[i] = {
+                        "data": data,
+                        "sent_at": send_time,
+                        "retries": 0,
+                    }
+                sock.sendto(data, (server_ip, server_port))
 
                 # Wait before sending next message
                 if i < num_messages:
@@ -106,7 +135,12 @@ def run_client(server_ip, server_port, num_messages, interval):
 
     # Wait a bit for remaining responses
     print("\n[CLIENT] Waiting for remaining responses...")
-    time.sleep(2.0)
+    while True:
+        with stats_lock:
+            remaining = len(waiting)
+        if remaining == 0:
+            break
+        time.sleep(0.1)
 
     # Stop receive thread
     running.clear()
@@ -114,25 +148,22 @@ def run_client(server_ip, server_port, num_messages, interval):
 
     total_time = time.time() - start_time
 
-    # Calculate lost count
-    with stats_lock:
-        lost_count = sent_count - received_count - corrupted_count
-
     # Print statistics
     print("\n" + "=" * 60)
     print("[CLIENT] STATISTICS")
     print("=" * 60)
-    print(f"Total messages sent:      {sent_count}")
+    print(f"Total messages sent:         {sent_count}")
     print(
-        f"Valid responses received: {received_count} ({received_count / sent_count * 100:.1f}%)"
+        f"Valid responses received:    {received_count} ({received_count / sent_count * 100:.1f}%)"
+    )
+    print(f"Retransmited messages sent:  {retransmit_count}")
+    print(
+        f"Corrupted replies discarded: {corrupted_count} ({corrupted_count / sent_count * 100:.1f}%)"
     )
     print(
-        f"Corrupted responses:      {corrupted_count} ({corrupted_count / sent_count * 100:.1f}%)"
+        f"Dropped messages:            {gave_up_count} ({gave_up_count / sent_count * 100:.1f}%)"
     )
-    print(
-        f"Lost/Timeout:             {lost_count} ({lost_count / sent_count * 100:.1f}%)"
-    )
-    print(f"Total time:               {total_time:.2f}s")
+    print(f"Total time:                  {total_time:.2f}s")
     print("=" * 60)
 
     sock.close()
