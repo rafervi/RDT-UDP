@@ -8,14 +8,17 @@ import socket
 import threading
 import time
 
+from rdt_packet import ACK, DATA, SKIP, make_packet, parse_packet
 
-def run_client(server_ip, server_port, num_messages, interval):
+
+def run_client(server_ip, server_port, num_messages, interval, timeout, max_retries):
     """Run a simple UDP client that sends and receives messages asynchronously"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(0.2)  # Short timeout for non-blocking receive
 
     print(f"[CLIENT] Connecting to {server_ip}:{server_port}")
     print(f"[CLIENT] Will send {num_messages} messages with {interval}s interval")
+    print(f"[CLIENT] Retransmission timeout {timeout}s, max {max_retries} retries")
     print("-" * 60)
 
     # Shared state with locks
@@ -24,10 +27,12 @@ def run_client(server_ip, server_port, num_messages, interval):
     corrupted_count = 0
     gave_up_count = 0
     retransmit_count = 0
-    TIMEOUT = 1.0
-    MAX_RETRIES = 10
+    TIMEOUT = timeout
+    MAX_RETRIES = max_retries
+    SKIP_RETRIES = 30  # a SKIP is small and important: retry it longer
     send_times = {}  # Track send time for each message number
-    waiting = {}
+    waiting = {}  # seq -> message still waiting for its reply
+    skips = {}  # seq -> SKIP notice still waiting for the server's confirmation
     stats_lock = threading.Lock()
     running = threading.Event()
     running.set()
@@ -42,46 +47,41 @@ def run_client(server_ip, server_port, num_messages, interval):
             try:
                 data, addr = sock.recvfrom(65535)
                 receive_time = time.time()
-                response = data.decode("utf-8", errors="replace")
+                parsed = parse_packet(data)  # None if the checksum does not match
 
-                # [C1] Read the sequence number from the packet header ("seq|payload")
-                # instead of searching the text for "Message #".
-                # The RTT is then calculated per sequence number.
-                rtt = None
-                msg_num = None
-                header, separator, payload = response.partition("|")
-                if separator and header.isdigit():
-                    msg_num = int(header)
-                    response = payload  # from here on: only the echo text
-                    with stats_lock:
-                        if msg_num in send_times:
-                            rtt = (receive_time - send_times[msg_num]) * 1000
-
-                # Check if response is valid or corrupted
                 with stats_lock:
-                    if "ECHO" in response and msg_num:
-                        rtt_str = f" (RTT: {rtt:.1f}ms)" if rtt else ""
-                        if msg_num in waiting:
-                            print(f"[CLIENT] ✓ Received valid response{rtt_str}")
-                            print(f"[CLIENT]   {response}")
-                            received_count += 1
-                            waiting.pop(msg_num, None)
-                        else:
-                            print(f"duplicate reply for #{msg_num}, ignored")
-                    else:
-                        rtt_str = f" (RTT: {rtt:.1f}ms)" if rtt else ""
-                        print(f"[CLIENT] ⚠ Received CORRUPTED response{rtt_str}")
-                        print(f"[CLIENT]   {response}")
+                    if parsed is None or parsed[0] not in (ACK, SKIP):
+                        # Treated like a lost reply: the timeout retransmits
                         corrupted_count += 1
+                        print("[CLIENT] ⚠ Received CORRUPTED response, dropped")
+                    elif parsed[0] == SKIP:
+                        # The server confirmed that it will skip this seq
+                        _, seq, _ = parsed
+                        if skips.pop(seq, None) is not None:
+                            print(f"[CLIENT] Server confirmed skip of #{seq}")
+                    else:
+                        _, seq, payload = parsed
+                        if seq in waiting:
+                            rtt = (receive_time - send_times[seq]) * 1000
+                            print(
+                                f"[CLIENT] ✓ Received valid response (RTT: {rtt:.1f}ms)"
+                            )
+                            print(f"[CLIENT]   {payload.decode('utf-8')}")
+                            received_count += 1
+                            waiting.pop(seq)
+                        else:
+                            print(f"[CLIENT] duplicate reply for #{seq}, ignored")
 
             except socket.timeout:
-                # No data available, continue
+                # No data available, still run the resend check below
                 pass
             except Exception as e:
                 if running.is_set():
                     print(f"[CLIENT] Receive error: {e}")
+
             now = time.time()
-            with stats_lock: #To Fix (rafervi)
+            with stats_lock:
+                # Resend overdue messages, or give up after MAX_RETRIES
                 for seq, entry in list(waiting.items()):
                     if now - entry["sent_at"] > TIMEOUT:
                         if entry["retries"] < MAX_RETRIES:
@@ -92,10 +92,26 @@ def run_client(server_ip, server_port, num_messages, interval):
                             print(
                                 f"[CLIENT] ↻ Retransmitting #{seq} (retry {entry['retries']})"
                             )
-                        else: #Packet drops after many retries, how to fix
+                        else:
                             print(f"[CLIENT] ✗ Too many retries, dropping #{seq}")
                             del waiting[seq]
                             gave_up_count += 1
+                            # Tell the server to stop waiting for this seq,
+                            # otherwise it can never deliver the later messages
+                            skip = make_packet(SKIP, seq)
+                            sock.sendto(skip, (server_ip, server_port))
+                            skips[seq] = {"data": skip, "sent_at": now, "retries": 0}
+
+                # The SKIP notice can get lost too: resend it like a message
+                for seq, entry in list(skips.items()):
+                    if now - entry["sent_at"] > TIMEOUT:
+                        if entry["retries"] < SKIP_RETRIES:
+                            sock.sendto(entry["data"], (server_ip, server_port))
+                            entry["sent_at"] = now
+                            entry["retries"] += 1
+                        else:
+                            print(f"[CLIENT] ✗ Server never confirmed skip of #{seq}")
+                            del skips[seq]
 
     # Start receive thread
     receive_thread = threading.Thread(target=receive_handler, daemon=True)
@@ -105,10 +121,7 @@ def run_client(server_ip, server_port, num_messages, interval):
     try:
         for i in range(1, num_messages + 1):
             message = f"Message #{i} from client at {time.strftime('%H:%M:%S')}"
-            # [C1] Put the sequence number in front of the message: "seq|payload".
-            # "data" is also what the retransmission code re-sends, so every retry
-            # of this message carries the same sequence number.
-            data = f"{i}|{message}".encode("utf-8")
+            data = make_packet(DATA, i, message.encode("utf-8"))
             try:
                 # Send message
                 print(f"\n[CLIENT] Sending: {message}")
@@ -133,11 +146,11 @@ def run_client(server_ip, server_port, num_messages, interval):
     except KeyboardInterrupt:
         print("\n[CLIENT] Interrupted by user")
 
-    # Wait a bit for remaining responses
+    # Wait until every message is delivered or dropped, and every skip confirmed
     print("\n[CLIENT] Waiting for remaining responses...")
     while True:
         with stats_lock:
-            remaining = len(waiting)
+            remaining = len(waiting) + len(skips)
         if remaining == 0:
             break
         time.sleep(0.1)
@@ -156,10 +169,8 @@ def run_client(server_ip, server_port, num_messages, interval):
     print(
         f"Valid responses received:    {received_count} ({received_count / sent_count * 100:.1f}%)"
     )
-    print(f"Retransmited messages sent:  {retransmit_count}")
-    print(
-        f"Corrupted replies discarded: {corrupted_count} ({corrupted_count / sent_count * 100:.1f}%)"
-    )
+    print(f"Retransmitted messages sent: {retransmit_count}")
+    print(f"Corrupted replies discarded: {corrupted_count}")
     print(
         f"Dropped messages:            {gave_up_count} ({gave_up_count / sent_count * 100:.1f}%)"
     )
@@ -194,9 +205,28 @@ def main():
         default=1.0,
         help="Interval between messages in seconds (default: 1.0)",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=1.0,
+        help="Retransmission timeout in seconds; use more than 2x the proxy delay (default: 1.0)",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=10,
+        help="Retries before a message is dropped (default: 10)",
+    )
 
     args = parser.parse_args()
-    run_client(args.server_ip, args.server_port, args.num_messages, args.interval)
+    run_client(
+        args.server_ip,
+        args.server_port,
+        args.num_messages,
+        args.interval,
+        args.timeout,
+        args.max_retries,
+    )
 
 
 if __name__ == "__main__":
